@@ -1,0 +1,31 @@
+// Prisma schema for SimpleAuth
+// To use PostgreSQL or MySQL, change the datasource provider and DATABASE_URL.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                   String    @id @default(uuid())
+  name                 String
+  email                String    @unique
+  passwordHash         String    @map("password_hash")
+  refreshToken         String?   @map("refresh_token")
+  refreshTokenExp      DateTime? @map("refresh_token_exp")
+  emailVerified        Boolean   @default(false) @map("email_verified")
+  verificationToken    String?   @unique @map("verification_token")
+  verificationExp      DateTime? @map("verification_exp")
+  failedLoginAttempts  Int       @default(0) @map("failed_login_attempts")
+  lockedUntil          DateTime? @map("locked_until")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  @@index([email])
+  @@index([verificationToken])
+  @@map("users")
+}

@@ -1,0 +1,96 @@
+<div class="auth-shell">
+  <div class="auth-card">
+    <div class="auth-card__brand">
+      <span class="logo">&#128274;</span>
+      <span>SimpleAuth</span>
+    </div>
+
+    <h1>Welcome back</h1>
+    <p class="subtitle">Sign in to continue to your dashboard.</p>
+
+    @if (lockedOut()) {
+      <div class="card" style="padding: 14px; margin-bottom: 16px; border-left: 4px solid var(--color-danger);">
+        <p style="margin: 0; color: var(--color-danger); font-weight: 600;">Account locked</p>
+        <p class="form-field__hint" style="margin: 4px 0 0;">{{ lockoutMessage() }}</p>
+      </div>
+    }
+
+    <form [formGroup]="form" (ngSubmit)="submit()" novalidate>
+      <div class="form-field">
+        <label class="form-field__label" for="identifier">Email or username</label>
+        <div class="form-field__input-wrap">
+          <input
+            id="identifier"
+            type="text"
+            class="form-field__input"
+            [class.is-invalid]="isInvalid('identifier')"
+            formControlName="identifier"
+            autocomplete="username"
+            placeholder="you@example.com"
+          />
+        </div>
+        @if (isInvalid('identifier')) {
+          <div class="form-field__error">
+            @if (hasError('identifier', 'required')) {
+              Email or username is required
+            } @else if (hasError('identifier', 'minlength')) {
+              Must be at least 3 characters
+            }
+          </div>
+        }
+      </div>
+
+      <div class="form-field">
+        <label class="form-field__label" for="password">Password</label>
+        <div class="form-field__input-wrap">
+          <input
+            id="password"
+            [type]="passwordVisible() ? 'text' : 'password'"
+            class="form-field__input"
+            [class.is-invalid]="isInvalid('password')"
+            formControlName="password"
+            autocomplete="current-password"
+            placeholder="Your password"
+          />
+          <button
+            type="button"
+            class="form-field__toggle-password"
+            (click)="togglePassword()"
+            [attr.aria-pressed]="passwordVisible()"
+            aria-label="Toggle password visibility"
+          >
+            {{ passwordVisible() ? 'Hide' : 'Show' }}
+          </button>
+        </div>
+        @if (isInvalid('password')) {
+          <div class="form-field__error">
+            @if (hasError('password', 'required')) {
+              Password is required
+            }
+          </div>
+        }
+      </div>
+
+      <div class="form-row">
+        <label class="checkbox">
+          <input type="checkbox" formControlName="remember" />
+          <span>Remember me</span>
+        </label>
+        <a routerLink="/forgot-password">Forgot password?</a>
+      </div>
+
+      <button type="submit" class="btn btn--primary btn--block" [disabled]="loading() || lockedOut()">
+        @if (loading()) {
+          <app-loading-spinner variant="light" label="Signing in" />
+          <span>Signing in&hellip;</span>
+        } @else {
+          <span>Sign in</span>
+        }
+      </button>
+
+      <p class="auth-card__footer">
+        Don&rsquo;t have an account? <a routerLink="/register">Create one</a>
+      </p>
+    </form>
+  </div>
+</div>

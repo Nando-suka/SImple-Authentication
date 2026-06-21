@@ -1,0 +1,79 @@
+<div class="app-shell">
+  <header class="app-header">
+    <div class="app-header__brand">
+      <span class="logo">&#128274;</span>
+      <span>SimpleAuth</span>
+    </div>
+
+    @if (user(); as u) {
+      <div class="app-header__user">
+        <div>
+          <div style="font-weight: 600;">{{ u.name }}</div>
+          <div style="color: var(--color-text-muted); font-size: 12px;">{{ u.email }}</div>
+        </div>
+        <div class="app-header__avatar" aria-hidden="true">{{ initials() }}</div>
+        <button type="button" class="btn btn--ghost" (click)="logout()" [disabled]="loading()">
+          Sign out
+        </button>
+      </div>
+    }
+  </header>
+
+  <main class="app-main">
+    @if (loading()) {
+      <div class="card" style="text-align: center; padding: 40px;">
+        <app-loading-spinner variant="dark" label="Loading dashboard" />
+        <p class="form-field__hint" style="margin-top: 12px;">Loading your dashboard&hellip;</p>
+      </div>
+    } @else if (user(); as u) {
+      <h1 style="margin-top: 0;">Welcome back, {{ u.name.split(' ')[0] }}!</h1>
+      <p class="form-field__hint" style="margin-top: -10px; margin-bottom: 24px;">
+        Here&rsquo;s a quick look at your account.
+      </p>
+
+      @if (!u.emailVerified) {
+        <div class="card" style="padding: 14px; margin-bottom: 16px; border-left: 4px solid var(--color-warning); background: var(--color-warning-soft);">
+          <p style="margin: 0; font-weight: 600; color: var(--color-warning);">Email not verified</p>
+          <p class="form-field__hint" style="margin: 4px 0 0;">
+            Your email address has not been verified yet. Some features may be limited.
+          </p>
+        </div>
+      }
+
+      <div class="stats-grid">
+        <div class="stat">
+          <div class="stat__label">Account ID</div>
+          <div class="stat__value" style="font-family: monospace; font-size: 14px; word-break: break-all;">
+            {{ u.id }}
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat__label">Email</div>
+          <div class="stat__value">{{ u.email }}</div>
+        </div>
+        <div class="stat">
+          <div class="stat__label">Email status</div>
+          <div class="stat__value" [style.color]="u.emailVerified ? 'var(--color-success)' : 'var(--color-warning)'">
+            {{ u.emailVerified ? 'Verified' : 'Not verified' }}
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat__label">Member since</div>
+          <div class="stat__value">{{ u.createdAt | date: 'mediumDate' }}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card__title">Security features active</h2>
+        <ul style="margin: 0; padding-left: 18px; color: var(--color-text-muted); line-height: 1.8;">
+          <li>Email verification required before full account access</li>
+          <li>Account locks after 5 failed login attempts (15 min cooldown)</li>
+          <li>CSRF protection on state-changing requests (logout)</li>
+          <li>JWT access token auto-attached via HTTP interceptor</li>
+          <li>Refresh token rotation on every refresh</li>
+          <li>Route guards protect all authenticated pages</li>
+        </ul>
+      </div>
+    }
+  </main>
+</div>
