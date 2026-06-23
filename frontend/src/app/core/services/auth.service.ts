@@ -1,6 +1,6 @@
-import { Injectable, signal } from '@angular/core';
+import { Injectable, OnDestroy, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Observable, catchError, map, of, tap, throwError } from 'rxjs';
+import { EMPTY, Observable, catchError, map, tap, throwError } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { StorageService } from './storage.service';
 import {
@@ -10,8 +10,6 @@ import {
   RegisterPayload,
   StoredTokens,
   User,
-  VerifyEmailPayload,
-  ResendVerificationPayload,
 } from '../models/auth.model';
 import { ApiEnvelope } from '../models/auth.model';
 
@@ -21,15 +19,20 @@ type MeResponse = { user: User };
 type CsrfResponse = { csrfToken: string };
 
 @Injectable({ providedIn: 'root' })
-export class AuthService {
+export class AuthService implements OnDestroy {
   private readonly apiUrl = environment.apiBaseUrl;
   private readonly userSignal = signal<User | null>(null);
   private refreshInFlight: Observable<StoredTokens> | null = null;
   private csrfToken = '';
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   readonly user = this.userSignal.asReadonly();
 
   constructor(private http: HttpClient, private storage: StorageService) {}
+
+  ngOnDestroy(): void {
+    this.clearRefreshTimer();
+  }
 
   fetchCsrfToken(): Observable<string> {
     return this.http
@@ -73,17 +76,17 @@ export class AuthService {
 
   logout(): Observable<void> {
     return this.http
-      .post<ApiEnvelope<null>>(`${this.apiUrl}/auth/logout`, {}, {
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/logout`, {}, {
         withCredentials: true,
         headers: { 'x-csrf-token': this.csrfToken },
       })
       .pipe(
-        map((res) => this.unwrap(res)),
         tap(() => this.clearSession()),
         catchError(() => {
           this.clearSession();
-          return of(void 0);
+          return EMPTY;
         }),
+        map(() => undefined),
       );
   }
 
@@ -113,6 +116,7 @@ export class AuthService {
         tap((tokens) => {
           const remember = existing.remember;
           this.storage.saveTokens(this.toStored(tokens, remember));
+          this.scheduleRefresh(tokens.expiresIn);
         }),
         tap({
           next: () => (this.refreshInFlight = null),
@@ -126,20 +130,20 @@ export class AuthService {
 
   forgotPassword(payload: ForgotPasswordPayload): Observable<void> {
     return this.http
-      .post<ApiEnvelope<null>>(`${this.apiUrl}/auth/forgot-password`, payload)
-      .pipe(map((res) => this.unwrap(res)), map(() => void 0));
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/forgot-password`, payload)
+      .pipe(map(() => undefined));
   }
 
   verifyEmail(token: string): Observable<void> {
     return this.http
-      .post<ApiEnvelope<null>>(`${this.apiUrl}/auth/verify-email`, { token })
-      .pipe(map((res) => this.unwrap(res)), map(() => void 0));
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/verify-email`, { token })
+      .pipe(map(() => undefined));
   }
 
   resendVerification(email: string): Observable<void> {
     return this.http
-      .post<ApiEnvelope<null>>(`${this.apiUrl}/auth/resend-verification`, { email })
-      .pipe(map((res) => this.unwrap(res)), map(() => void 0));
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/resend-verification`, { email })
+      .pipe(map(() => undefined));
   }
 
   hasValidAccessToken(): boolean {
@@ -153,7 +157,22 @@ export class AuthService {
     this.userSignal.set(user);
   }
 
+  /**
+   * Start the proactive refresh timer for an existing session (e.g. on app boot).
+   */
+  startRefreshTimerFromCache(): void {
+    const tokens = this.storage.getTokens();
+    if (tokens && this.hasValidAccessToken()) {
+      const elapsedSec = (Date.now() - tokens.issuedAt) / 1000;
+      const remainingSec = Math.max(tokens.expiresIn - elapsedSec, 0);
+      if (remainingSec > 0) {
+        this.scheduleRefresh(remainingSec);
+      }
+    }
+  }
+
   clearSession(): void {
+    this.clearRefreshTimer();
     this.storage.clearTokens();
     this.userSignal.set(null);
     this.csrfToken = '';
@@ -162,6 +181,36 @@ export class AuthService {
   private persist(user: User, tokens: AuthTokens, remember: boolean): void {
     this.userSignal.set(user);
     this.storage.saveTokens(this.toStored(tokens, remember));
+    this.scheduleRefresh(tokens.expiresIn);
+  }
+
+  /**
+   * Schedule a proactive token refresh 60 seconds before expiry.
+   * Avoids the user hitting a 401 mid-request.
+   */
+  private scheduleRefresh(expiresIn: number): void {
+    this.clearRefreshTimer();
+    // Refresh when 80% of the access token lifetime has elapsed,
+    // but no later than 60s before expiry
+    const refreshInMs = Math.max((expiresIn * 0.8) * 1000, (expiresIn - 60) * 1000);
+
+    this.refreshTimer = setTimeout(() => {
+      const tokens = this.storage.getTokens();
+      if (!tokens) return;
+
+      this.refreshTokens().subscribe({
+        error: () => {
+          // Proactive refresh failed — will be handled on next request
+        },
+      });
+    }, refreshInMs);
+  }
+
+  private clearRefreshTimer(): void {
+    if (this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
   }
 
   private toStored(tokens: AuthTokens, remember: boolean): StoredTokens {

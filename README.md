@@ -4,7 +4,7 @@ A complete, production-style authentication system with an **Angular 17** fronte
 
 It implements the full auth flow: register, login, refresh, logout, and a protected dashboard, with JWT access/refresh tokens, bcrypt password hashing, rate limiting, CORS, input sanitization, route guards, and an HTTP interceptor that attaches the bearer token to every request.
 
-Security features include **email verification** (send-link flow, blocked login until verified), **account lockout** (configurable max attempts + cooldown), and **CSRF protection** (double-submit cookie pattern on state-changing endpoints).
+Security features include **email verification** (send-link flow, blocked login until verified), **account lockout** (configurable max attempts + cooldown), **CSRF protection** (timing-safe double-submit cookie pattern), **timing-safe token comparisons**, and **concurrent refresh-token locking**.
 
 ---
 
@@ -17,11 +17,12 @@ SimpleAuth/
 │   └── src/
 │       ├── config/         env + Prisma client
 │       ├── controllers/    HTTP handlers
-│       ├── middleware/     auth, error, rate limiter, CSRF
+│       ├── middleware/     auth, error, rate limiter, CSRF, request ID
 │       ├── routes/         /api/auth/*
 │       ├── services/       authService, tokenService, emailService
-│       ├── utils/          response, errors, sanitization
+│       ├── utils/          response, errors, sanitization, logger
 │       ├── validators/     zod schemas
+│       ├── types/          express augmentation
 │       └── server.ts
 └── frontend/               Angular 17 (standalone, signals)
     └── src/app/
@@ -104,7 +105,7 @@ All responses use the envelope `{ status, message, data }`. `status` is `"succes
 | POST   | `/api/auth/resend-verification` | public | Resends verification email (silent if not registered)|
 | POST   | `/api/auth/logout`         | bearer+CSRF | Revokes the user's current refresh token          |
 | GET    | `/api/auth/me`             | bearer   | Returns the current user                             |
-| GET    | `/api/health`              | public   | Liveness probe                                       |
+| GET    | `/api/health`              | public   | Liveness probe (DB ping + memory stats)              |
 
 *\* Refresh requires the refresh token to match the one stored on the user record and to not be expired. Refresh tokens are rotated on every successful refresh.*
 
@@ -147,12 +148,12 @@ Content-Type: application/json
 ## Security
 
 - **Email verification**: new accounts are created with `emailVerified = false`. A verification link (24-hour expiry) is emailed. Login is blocked until the user clicks the link. `POST /api/auth/verify-email` validates the token; `POST /api/auth/resend-verification` issues a fresh token.
-- **Account lockout**: after N failed login attempts (`LOCKOUT_MAX_ATTEMPTS`, default 5), the account is locked for `LOCKOUT_DURATION_MS` (default 15 min). The login endpoint returns `429` with a remaining-time message. Successful login resets the counter.
-- **CSRF protection**: double-submit cookie pattern. `GET /api/auth/csrf-token` sets a signed `XSRF-TOKEN` cookie (httpOnly=false, SameSite=Strict). The Angular interceptor reads this cookie and sends its value as the `x-csrf-token` header on POST/PUT/PATCH/DELETE. The server compares cookie and header, rejecting mismatches with `403`. Applied to the `/logout` endpoint.
+- **Account lockout**: after N failed login attempts (`LOCKOUT_MAX_ATTEMPTS`, default 5), the account is locked for `LOCKOUT_DURATION_MS` (default 15 min). The login endpoint returns `429` with a remaining-time message. Successful login resets the counter. Lockout check is performed **before** bcrypt comparison to prevent timing-based account enumeration.
+- **CSRF protection**: double-submit cookie pattern with **timing-safe comparison**. `GET /api/auth/csrf-token` sets a HMAC-signed `XSRF-TOKEN` cookie (httpOnly=false, SameSite=Strict). The Angular interceptor reads this cookie and sends its value as the `x-csrf-token` header on POST/PUT/PATCH/DELETE. The server verifies the cookie signature with `crypto.timingSafeEqual` and compares the raw token with `crypto.timingSafeEqual`. An **Origin/Referer header check** provides defence-in-depth against CSRF. Applied to the `/logout` endpoint.
 - **Password hashing**: bcrypt with cost factor 12 (`BCRYPT_ROUNDS`). Plaintext passwords are never stored or logged.
 - **Password strength**: minimum 8 characters, must include uppercase, lowercase, and a number (enforced on both frontend and backend).
 - **JWT**: HS256, access token 15 min, refresh token 7 days, distinct secrets, `jti` for traceability.
-- **Refresh-token rotation**: every successful `/refresh` issues a new refresh token and replaces the one stored on the user; the old one is invalidated.
+- **Refresh-token rotation**: every successful `/refresh` issues a new refresh token and replaces the one stored on the user; the old one is invalidated. Token comparison uses **`crypto.timingSafeEqual`** to prevent timing attacks. A **concurrent refresh lock** prevents multiple simultaneous requests from rotating the same token.
 - **Token storage**:
   - "Remember me" → `localStorage` (survives browser restart).
   - Default → `sessionStorage` (cleared when the tab closes).
@@ -160,14 +161,20 @@ Content-Type: application/json
   - `authGuard` — blocks `/dashboard` and any future protected route for unauthenticated users; redirects to `/login?returnUrl=...`.
   - `guestGuard` — redirects authenticated users away from `/login`, `/register`, `/forgot-password`.
 - **HTTP interceptors**:
-  - `authInterceptor` — attaches `Authorization: Bearer <accessToken>` to every `/api/*` request when a token is available, plus `x-csrf-token` header on POST/PUT/PATCH/DELETE (reads from the CSRF service which fetches from the `XSRF-TOKEN` cookie).
-  - `errorInterceptor` — on a 401 with an invalid access token, attempts a single refresh, retries the request, and forces logout if the refresh fails. On 403, redirects to the unverified-email page if the message indicates email verification is needed. On 429, shows a lockout toast.
+  - `authInterceptor` — attaches `Authorization: Bearer <accessToken>` to every `/api/*` request when a token is available, plus `x-csrf-token` header on POST/PUT/PATCH/DELETE.
+  - `errorInterceptor` — on a 401 with an invalid access token, deduplicates concurrent refresh attempts, attempts a single refresh, retries the original request, and forces logout if the refresh fails. On 403, redirects to the unverified-email page if the message indicates email verification is needed. On 429, shows a lockout toast. Returns typed `ApiError` objects.
+- **Proactive token refresh**: the `AuthService` schedules a token refresh at 80% of the access token's lifetime (but no later than 60 s before expiry), preventing the user from hitting a 401 mid-session.
 - **Rate limiting**: `express-rate-limit` on `/api/*` (100 req / 15 min) and on auth endpoints (10 / 15 min) with successful requests excluded from the auth counter.
-- **CORS**: configurable allow-list, credentials enabled, only the documented HTTP methods allowed.
+- **CORS**: configurable allow-list, credentials enabled, only the documented HTTP methods allowed. In production, requests without a valid Origin or Referer are rejected.
 - **Helmet**: standard security headers (CSP disabled in dev for an easier DX).
 - **HPP**: HTTP parameter pollution protection.
-- **Input sanitization**: `xss` library trims and sanitizes all string body fields; `validator.ts` (zod) enforces types, lengths, regex, and structural rules. Prisma parameterizes all queries — SQL injection is not possible.
+- **Input sanitization**: `xss` library trims and sanitises all string body fields; `validator.ts` (zod) enforces types, lengths, regex, and structural rules. Prisma parameterises all queries — SQL injection is not possible.
 - **Body size limit**: 10 KB per request to mitigate DoS via large payloads.
+- **Request ID**: every request receives a UUID (`X-Request-Id` header) for distributed tracing. Logged in structured output and included in all error responses.
+- **Structured logging**: all log output uses a structured format (`[LEVEL] [component] message {context}`). Console output in development; ready for JSON transport in production. Database queries are logged at debug level with duration.
+- **Atomic registration**: user creation and token issuance happen inside a Prisma `$transaction`, ensuring no partial state on failure.
+- **Graceful shutdown**: `SIGTERM`/`SIGINT` handlers drain the HTTP server and disconnect Prisma cleanly before exiting. Unhandled rejections and uncaught exceptions are caught and logged.
+- **Health check**: `GET /api/health` pings the database (`SELECT 1`) and returns uptime, memory usage (RSS + heap), and DB connection status.
 - **HTTPS**: terminate TLS at your reverse proxy (Nginx, Caddy, Cloudflare, etc.). In production, run the API behind a proxy that forces HTTPS and sets `Strict-Transport-Security` (helmet does this once HTTPS is detected via `trust proxy`).
 
 ---
@@ -231,6 +238,9 @@ model User {
 - **Real-time validation**: the register form evaluates password rules on every keystroke and renders a strength meter.
 - **Loading states**: each async form has a `loading` signal; the submit button swaps to a spinner.
 - **Toast notifications**: success/error feedback for every auth action.
+- **Proactive token refresh**: `AuthService` schedules a timer to refresh the access token before it expires, avoiding 401 errors mid-session. The timer is reset on every login, refresh, and cleared on logout.
+- **Deduplication of refresh requests**: concurrent 401 errors share a single refresh call via `refreshInFlight`, preventing refresh-token race conditions.
+- **Typed errors**: `ApiError { status, message }` is returned from the error interceptor instead of untyped objects.
 
 ### Frontend scripts
 
@@ -277,7 +287,10 @@ curl -s -X POST http://localhost:3000/api/auth/logout \
   -H "x-csrf-token: $CSRF" \
   -b cookies.txt
 
-# 8. Resend verification email
+# 8. Health check (returns DB status + memory usage)
+curl -s http://localhost:3000/api/health
+
+# 9. Resend verification email
 curl -s -X POST http://localhost:3000/api/auth/resend-verification \
   -H 'Content-Type: application/json' \
   -d '{"email":"jane@example.com"}'

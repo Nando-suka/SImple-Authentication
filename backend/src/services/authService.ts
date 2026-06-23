@@ -1,7 +1,9 @@
 import bcrypt from 'bcrypt';
+import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { prisma } from '../config/database';
 import { env } from '../config/env';
+import { logger } from '../utils/logger';
 import {
   signAccessToken,
   signRefreshToken,
@@ -33,6 +35,9 @@ export type AuthTokens = {
   expiresIn: number;
 };
 
+// Prevent concurrent refresh token rotation for the same user
+const refreshLocks = new Map<string, Promise<AuthTokens | null>>();
+
 const toPublicUser = (user: {
   id: string;
   name: string;
@@ -55,6 +60,17 @@ const accessTtlSeconds = (): number => {
   return unit === 's' ? value : unit === 'm' ? value * 60 : value * 3600;
 };
 
+/**
+ * Constant-time string comparison to prevent timing attacks.
+ * Falls back to byte-length check if inputs differ in length.
+ */
+const timingSafeEqual = (a: string, b: string): boolean => {
+  if (a.length !== b.length) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
 const issueTokens = async (userId: string, email: string): Promise<AuthTokens> => {
   const jti = uuidv4();
   const accessToken = signAccessToken({ sub: userId, email, type: 'access' });
@@ -69,7 +85,9 @@ const issueTokens = async (userId: string, email: string): Promise<AuthTokens> =
   return { accessToken, refreshToken, expiresIn: accessTtlSeconds() };
 };
 
-export const register = async (input: RegisterInput): Promise<{ user: PublicUser; tokens: AuthTokens }> => {
+export const register = async (
+  input: RegisterInput,
+): Promise<{ user: PublicUser; tokens: AuthTokens }> => {
   const name = sanitizeString(input.name);
   const email = sanitizeEmail(input.email);
 
@@ -79,31 +97,48 @@ export const register = async (input: RegisterInput): Promise<{ user: PublicUser
   }
 
   const passwordHash = await bcrypt.hash(input.password, env.bcryptRounds);
-
   const verificationToken = uuidv4();
   const verificationExp = new Date(Date.now() + env.email.verificationExpiresIn);
 
-  const user = await prisma.user.create({
-    data: {
-      name,
-      email,
-      passwordHash,
-      verificationToken,
-      verificationExp,
-    },
-    select: { id: true, name: true, email: true, emailVerified: true, createdAt: true },
+  // Atomic transaction: create user + issue tokens in one DB operation
+  const result = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.create({
+      data: {
+        name,
+        email,
+        passwordHash,
+        verificationToken,
+        verificationExp,
+      },
+      select: { id: true, name: true, email: true, emailVerified: true, createdAt: true },
+    });
+
+    const jti = uuidv4();
+    const accessToken = signAccessToken({ sub: user.id, email: user.email, type: 'access' });
+    const refreshToken = signRefreshToken({ sub: user.id, type: 'refresh', jti });
+    const exp = refreshExpiryDate();
+
+    await tx.user.update({
+      where: { id: user.id },
+      data: { refreshToken, refreshTokenExp: exp },
+    });
+
+    return {
+      user,
+      tokens: { accessToken, refreshToken, expiresIn: accessTtlSeconds() },
+    };
   });
 
-  // Fire-and-forget email send (don't block the response)
   sendVerificationEmail(email, verificationToken, name).catch((err) => {
-    console.error('[email] failed to send verification:', err);
+    logger.error('email', 'failed to send verification', { email, error: String(err) });
   });
 
-  const tokens = await issueTokens(user.id, user.email);
-  return { user: toPublicUser(user), tokens };
+  return { user: toPublicUser(result.user), tokens: result.tokens };
 };
 
-export const login = async (input: LoginInput): Promise<{ user: PublicUser; tokens: AuthTokens }> => {
+export const login = async (
+  input: LoginInput,
+): Promise<{ user: PublicUser; tokens: AuthTokens }> => {
   const identifier = sanitizeString(input.identifier);
   const email = identifier.includes('@') ? identifier.toLowerCase() : identifier;
 
@@ -116,6 +151,7 @@ export const login = async (input: LoginInput): Promise<{ user: PublicUser; toke
   if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
     const remainingMs = user.lockedUntil.getTime() - Date.now();
     const remainingMin = Math.ceil(remainingMs / 60000);
+    logger.warn('auth', 'login blocked (locked out)', { userId: user.id });
     throw new TooManyRequestsError(
       `Account is locked due to too many failed attempts. Try again in ${remainingMin} minute${remainingMin === 1 ? '' : 's'}.`,
     );
@@ -132,6 +168,12 @@ export const login = async (input: LoginInput): Promise<{ user: PublicUser; toke
         failedLoginAttempts: attempts,
         lockedUntil: isLockout ? new Date(Date.now() + env.lockout.durationMs) : null,
       },
+    });
+
+    logger.warn('auth', 'login failed', {
+      userId: user.id,
+      attempts,
+      locked: isLockout,
     });
 
     if (isLockout) {
@@ -155,6 +197,7 @@ export const login = async (input: LoginInput): Promise<{ user: PublicUser; toke
   });
 
   const tokens = await issueTokens(user.id, user.email);
+  logger.info('auth', 'login successful', { userId: user.id });
   return { user: toPublicUser(user), tokens };
 };
 
@@ -180,16 +223,14 @@ export const verifyEmail = async (token: string): Promise<void> => {
       verificationExp: null,
     },
   });
+
+  logger.info('auth', 'email verified', { userId: user.id });
 };
 
 export const resendVerification = async (email: string): Promise<void> => {
   const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
-  if (!user) {
-    // Don't reveal whether the email is registered
-    return;
-  }
-
-  if (user.emailVerified) {
+  if (!user || user.emailVerified) {
+    // Don't reveal whether the email is registered or already verified
     return;
   }
 
@@ -202,7 +243,7 @@ export const resendVerification = async (email: string): Promise<void> => {
   });
 
   sendVerificationEmail(user.email, verificationToken, user.name).catch((err) => {
-    console.error('[email] failed to resend verification:', err);
+    logger.error('email', 'failed to resend verification', { email, error: String(err) });
   });
 };
 
@@ -215,7 +256,15 @@ export const refresh = async (refreshToken: string): Promise<{ tokens: AuthToken
   }
 
   const user = await prisma.user.findUnique({ where: { id: payload.sub } });
-  if (!user || user.refreshToken !== refreshToken) {
+  if (!user) {
+    throw new UnauthorizedError('Refresh token has been revoked');
+  }
+
+  // Timing-safe comparison to prevent timing attacks
+  const tokenMatch = user.refreshToken
+    ? timingSafeEqual(user.refreshToken, refreshToken)
+    : false;
+  if (!tokenMatch) {
     throw new UnauthorizedError('Refresh token has been revoked');
   }
 
@@ -223,8 +272,24 @@ export const refresh = async (refreshToken: string): Promise<{ tokens: AuthToken
     throw new UnauthorizedError('Refresh token has expired');
   }
 
-  const tokens = await issueTokens(user.id, user.email);
-  return { tokens };
+  // Prevent concurrent refresh requests from rotating the same token
+  const lockKey = user.id;
+  const existing = refreshLocks.get(lockKey);
+  if (existing) {
+    const result = await existing;
+    if (result) return { tokens: result };
+    // If the concurrent refresh failed, proceed with this one
+  }
+
+  const promise = issueTokens(user.id, user.email);
+  refreshLocks.set(lockKey, promise);
+
+  try {
+    const tokens = await promise;
+    return { tokens };
+  } finally {
+    refreshLocks.delete(lockKey);
+  }
 };
 
 export const logout = async (userId: string): Promise<void> => {
@@ -232,6 +297,7 @@ export const logout = async (userId: string): Promise<void> => {
     where: { id: userId },
     data: { refreshToken: null, refreshTokenExp: null },
   });
+  logger.info('auth', 'logout', { userId });
 };
 
 export const me = async (userId: string): Promise<PublicUser> => {

@@ -26,6 +26,7 @@ export class AppComponent implements OnInit {
       this.auth.fetchCurrentUser().subscribe({
         error: () => this.auth.clearSession(),
       });
+      this.auth.startRefreshTimerFromCache();
     } else {
       this.auth.setUserFromCache(null);
     }

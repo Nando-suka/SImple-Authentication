@@ -4,6 +4,7 @@ import { Router } from '@angular/router';
 import { catchError, switchMap, throwError } from 'rxjs';
 import { AuthService } from '../services/auth.service';
 import { ToastService } from '../services/toast.service';
+import type { ApiError } from '../models/api-error.model';
 
 const SKIP_REFRESH_PATHS = ['/api/auth/login', '/api/auth/register', '/api/auth/refresh'];
 
@@ -17,12 +18,11 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
       const shouldSkip = SKIP_REFRESH_PATHS.some((p) => req.url.endsWith(p));
 
       // 401 — try refresh, then force logout
-      if (err.status === 401 && !shouldSkip && auth.hasValidAccessToken() === false) {
-        const stored = auth.refreshTokens();
-        return stored.pipe(
-          switchMap(() => {
+      if (err.status === 401 && !shouldSkip) {
+        return auth.refreshTokens().pipe(
+          switchMap((newTokens) => {
             const cloned = req.clone({
-              setHeaders: { Authorization: `Bearer ${stored.accessToken}` },
+              setHeaders: { Authorization: `Bearer ${newTokens.accessToken}` },
             });
             return next(cloned);
           }),
@@ -35,7 +35,8 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
         );
       }
 
-      if (err.status === 401 && !shouldSkip) {
+      // 401 without refresh attempt — force logout
+      if (err.status === 401) {
         auth.clearSession();
         router.navigate(['/login']);
         toast.error('Your session has expired. Please sign in again.');
@@ -54,8 +55,10 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
         toast.error(extractMessage(err), 'Account locked');
       }
 
-      const message = extractMessage(err);
-      return throwError(() => ({ status: err.status, message }));
+      return throwError(() => ({
+        status: err.status,
+        message: extractMessage(err),
+      } as ApiError));
     }),
   );
 };
