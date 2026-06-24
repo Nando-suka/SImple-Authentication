@@ -1,0 +1,11 @@
+{
+  "name": "simpleauth",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "npm run dev --prefix backend",
+    "build": "npm run build --prefix backend && npm run build --prefix frontend",
+    "start": "npm start --prefix backend",
+    "lint": "npm run lint --prefix frontend"
+  }
+}
