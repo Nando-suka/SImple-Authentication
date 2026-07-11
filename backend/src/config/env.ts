@@ -3,9 +3,24 @@ import path from 'path';
 
 dotenv.config({ path: path.join(process.cwd(), '.env') });
 
+const isProd = (process.env.NODE_ENV ?? 'development') === 'production';
+
 const required = (name: string, fallback?: string): string => {
   const value = process.env[name] ?? fallback;
   if (value === undefined || value === '') {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  if (isProd && fallback && value === fallback) {
+    throw new Error(
+      `Environment variable ${name} must be overridden in production — the default value is not secure.`,
+    );
+  }
+  return value;
+};
+
+const requireNoFallback = (name: string): string => {
+  const value = process.env[name];
+  if (!value) {
     throw new Error(`Missing required environment variable: ${name}`);
   }
   return value;
@@ -13,7 +28,13 @@ const required = (name: string, fallback?: string): string => {
 
 export const env = {
   nodeEnv: process.env.NODE_ENV ?? 'development',
-  port: parseInt(process.env.PORT ?? '3000', 10),
+  port: (() => {
+    const raw = parseInt(process.env.PORT ?? '3000', 10);
+    if (Number.isNaN(raw) || raw < 1 || raw > 65535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
+    return raw;
+  })(),
   corsOrigin: (process.env.CORS_ORIGIN ?? 'http://localhost:4200')
     .split(',')
     .map((o) => o.trim()),
@@ -22,13 +43,19 @@ export const env = {
   databaseUrl: required('DATABASE_URL'),
 
   jwt: {
-    accessSecret: required('JWT_ACCESS_SECRET', 'dev_access_secret_change_me_at_least_32_chars'),
-    refreshSecret: required('JWT_REFRESH_SECRET', 'dev_refresh_secret_change_me_at_least_32_chars'),
+    accessSecret: isProd ? requireNoFallback('JWT_ACCESS_SECRET') : required('JWT_ACCESS_SECRET', 'dev_access_secret_change_me_at_least_32_chars'),
+    refreshSecret: isProd ? requireNoFallback('JWT_REFRESH_SECRET') : required('JWT_REFRESH_SECRET', 'dev_refresh_secret_change_me_at_least_32_chars'),
     accessExpiresIn: process.env.JWT_ACCESS_EXPIRES_IN ?? '15m',
     refreshExpiresIn: process.env.JWT_REFRESH_EXPIRES_IN ?? '7d',
   },
 
-  bcryptRounds: parseInt(process.env.BCRYPT_ROUNDS ?? '12', 10),
+  bcryptRounds: (() => {
+    const raw = parseInt(process.env.BCRYPT_ROUNDS ?? '12', 10);
+    if (Number.isNaN(raw) || raw < 4 || raw > 20) {
+      throw new Error(`Invalid BCRYPT_ROUNDS value: ${process.env.BCRYPT_ROUNDS} (must be 4–20)`);
+    }
+    return raw;
+  })(),
 
   rateLimit: {
     windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS ?? '900000', 10),
@@ -49,10 +76,11 @@ export const env = {
     pass: process.env.SMTP_PASS ?? '',
     from: process.env.SMTP_FROM ?? '"SimpleAuth" <noreply@simpleauth.dev>',
     verificationExpiresIn: parseInt(process.env.VERIFICATION_EXPIRES_IN ?? '86400000', 10), // 24h
+    resetExpiresIn: parseInt(process.env.RESET_EXPIRES_IN ?? '3600000', 10), // 1h
   },
 
   csrf: {
-    secret: required('CSRF_SECRET', 'dev_csrf_secret_change_me_at_least_32_chars'),
+    secret: isProd ? requireNoFallback('CSRF_SECRET') : required('CSRF_SECRET', 'dev_csrf_secret_change_me_at_least_32_chars'),
     cookieMaxAge: parseInt(process.env.CSRF_COOKIE_MAX_AGE ?? '3600000', 10), // 1h
   },
 

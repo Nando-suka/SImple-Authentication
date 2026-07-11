@@ -17,8 +17,16 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
     catchError((err: HttpErrorResponse) => {
       const shouldSkip = SKIP_REFRESH_PATHS.some((p) => req.url.endsWith(p));
 
-      // 401 — try refresh, then force logout
-      if (err.status === 401 && !shouldSkip) {
+      // Login/register/refresh failures — don't interfere, let the component handle it
+      if (err.status === 401 && shouldSkip) {
+        return throwError(() => ({
+          status: err.status,
+          message: extractMessage(err),
+        } as ApiError));
+      }
+
+      // 401 on protected routes — try refresh, then force logout
+      if (err.status === 401) {
         return auth.refreshTokens().pipe(
           switchMap((newTokens) => {
             const cloned = req.clone({
@@ -33,13 +41,6 @@ export const errorInterceptor: HttpInterceptorFn = (req, next) => {
             return throwError(() => refreshErr);
           }),
         );
-      }
-
-      // 401 without refresh attempt — force logout
-      if (err.status === 401) {
-        auth.clearSession();
-        router.navigate(['/login']);
-        toast.error('Your session has expired. Please sign in again.');
       }
 
       // 403 — email not verified

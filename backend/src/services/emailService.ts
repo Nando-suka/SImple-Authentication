@@ -1,13 +1,19 @@
 import nodemailer from 'nodemailer';
+import type { Transporter } from 'nodemailer';
 import { env } from '../config/env';
+import { logger } from '../utils/logger';
 
 const isConfigured = (): boolean => {
   return env.email.user !== '' && env.email.pass !== '';
 };
 
-const createTransport = () => {
+let _transport: Transporter | null = null;
+
+const getTransport = (): Transporter | null => {
+  if (_transport) return _transport;
   if (!isConfigured()) return null;
-  return nodemailer.createTransport({
+
+  _transport = nodemailer.createTransport({
     host: env.email.host,
     port: env.email.port,
     secure: env.email.secure,
@@ -16,14 +22,21 @@ const createTransport = () => {
       pass: env.email.pass,
     },
   });
+
+  logger.info('email', 'SMTP transport created', { host: env.email.host, port: env.email.port });
+  return _transport;
 };
+
+const escapeHtml = (str: string): string =>
+  str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 export const sendVerificationEmail = async (
   to: string,
   token: string,
   userName: string,
 ): Promise<void> => {
-  const verifyUrl = `${env.appUrl}/verify-email?token=${token}`;
+  const verifyUrl = `${env.appUrl}/verify-email?token=${encodeURIComponent(token)}`;
+  const safeName = escapeHtml(userName);
 
   const htmlBody = `
     <!DOCTYPE html>
@@ -43,7 +56,7 @@ export const sendVerificationEmail = async (
     <body>
       <div class="container">
         <h1>Verify your email</h1>
-        <p>Hi ${userName},</p>
+        <p>Hi ${safeName},</p>
         <p>Thanks for signing up for SimpleAuth. Please verify your email address by clicking the button below:</p>
         <a href="${verifyUrl}" class="btn">Verify Email Address</a>
         <p>Or copy and paste this link into your browser:</p>
@@ -59,10 +72,11 @@ export const sendVerificationEmail = async (
 
   const textBody = `Hi ${userName},\n\nPlease verify your email by visiting:\n${verifyUrl}\n\nThis link expires in 24 hours.\n`;
 
-  const transport = createTransport();
+  const transport = getTransport();
 
   if (!transport) {
-    console.log(`[email] SMTP not configured. Verification link for ${to}:\n${verifyUrl}`);
+    logger.info('email', 'SMTP not configured — verification link logged', { to });
+    logger.info('email', `Verification link: ${verifyUrl}`);
     return;
   }
 
@@ -74,7 +88,7 @@ export const sendVerificationEmail = async (
     html: htmlBody,
   });
 
-  console.log(`[email] verification sent to ${to}`);
+  logger.info('email', 'verification email sent', { to });
 };
 
 export const sendPasswordResetEmail = async (
@@ -82,7 +96,8 @@ export const sendPasswordResetEmail = async (
   token: string,
   userName: string,
 ): Promise<void> => {
-  const resetUrl = `${env.appUrl}/reset-password?token=${token}`;
+  const resetUrl = `${env.appUrl}/reset-password?token=${encodeURIComponent(token)}`;
+  const safeName = escapeHtml(userName);
 
   const htmlBody = `
     <!DOCTYPE html>
@@ -102,7 +117,7 @@ export const sendPasswordResetEmail = async (
     <body>
       <div class="container">
         <h1>Reset your password</h1>
-        <p>Hi ${userName},</p>
+        <p>Hi ${safeName},</p>
         <p>We received a request to reset your password. Click the button below to proceed:</p>
         <a href="${resetUrl}" class="btn">Reset Password</a>
         <p>Or copy and paste this link into your browser:</p>
@@ -118,10 +133,11 @@ export const sendPasswordResetEmail = async (
 
   const textBody = `Hi ${userName},\n\nReset your password by visiting:\n${resetUrl}\n\nThis link expires in 1 hour.\n`;
 
-  const transport = createTransport();
+  const transport = getTransport();
 
   if (!transport) {
-    console.log(`[email] SMTP not configured. Password reset link for ${to}:\n${resetUrl}`);
+    logger.info('email', 'SMTP not configured — password reset link logged', { to });
+    logger.info('email', `Password reset link: ${resetUrl}`);
     return;
   }
 
@@ -133,5 +149,5 @@ export const sendPasswordResetEmail = async (
     html: htmlBody,
   });
 
-  console.log(`[email] password reset sent to ${to}`);
+  logger.info('email', 'password reset email sent', { to });
 };

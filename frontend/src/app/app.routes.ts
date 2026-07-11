@@ -32,6 +32,14 @@ export const routes: Routes = [
     title: 'Reset password · SimpleAuth',
   },
   {
+    path: 'reset-password',
+    loadComponent: () =>
+      import('./features/auth/reset-password/reset-password.component').then(
+        (m) => m.ResetPasswordComponent,
+      ),
+    title: 'Set new password · SimpleAuth',
+  },
+  {
     path: 'verify-email',
     loadComponent: () =>
       import('./features/auth/verify-email/verify-email.component').then(

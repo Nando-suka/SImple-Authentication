@@ -20,6 +20,8 @@ model User {
   emailVerified        Boolean   @default(false) @map("email_verified")
   verificationToken    String?   @unique @map("verification_token")
   verificationExp      DateTime? @map("verification_exp")
+  resetToken           String?   @unique @map("reset_token")
+  resetTokenExp        DateTime? @map("reset_token_exp")
   failedLoginAttempts  Int       @default(0) @map("failed_login_attempts")
   lockedUntil          DateTime? @map("locked_until")
   createdAt            DateTime  @default(now()) @map("created_at")

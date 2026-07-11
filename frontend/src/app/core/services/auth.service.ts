@@ -1,6 +1,6 @@
 import { Injectable, OnDestroy, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { EMPTY, Observable, catchError, map, tap, throwError } from 'rxjs';
+import { EMPTY, Observable, catchError, map, shareReplay, tap, throwError } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { StorageService } from './storage.service';
 import {
@@ -56,7 +56,9 @@ export class AuthService implements OnDestroy {
 
   register(payload: RegisterPayload, remember = false): Observable<StoredTokens> {
     return this.http
-      .post<ApiEnvelope<AuthResponse>>(`${this.apiUrl}/auth/register`, payload)
+      .post<ApiEnvelope<AuthResponse>>(`${this.apiUrl}/auth/register`, payload, {
+        withCredentials: true,
+      })
       .pipe(
         map((res) => this.unwrap(res)),
         tap(({ user, tokens }) => this.persist(user, tokens, remember)),
@@ -66,7 +68,9 @@ export class AuthService implements OnDestroy {
 
   login(payload: LoginPayload, remember = false): Observable<StoredTokens> {
     return this.http
-      .post<ApiEnvelope<AuthResponse>>(`${this.apiUrl}/auth/login`, payload)
+      .post<ApiEnvelope<AuthResponse>>(`${this.apiUrl}/auth/login`, payload, {
+        withCredentials: true,
+      })
       .pipe(
         map((res) => this.unwrap(res)),
         tap(({ user, tokens }) => this.persist(user, tokens, remember)),
@@ -92,7 +96,9 @@ export class AuthService implements OnDestroy {
 
   fetchCurrentUser(): Observable<User> {
     return this.http
-      .get<ApiEnvelope<MeResponse>>(`${this.apiUrl}/auth/me`)
+      .get<ApiEnvelope<MeResponse>>(`${this.apiUrl}/auth/me`, {
+        withCredentials: true,
+      })
       .pipe(
         map((res) => this.unwrap(res).user),
         tap((user) => this.userSignal.set(user)),
@@ -110,7 +116,7 @@ export class AuthService implements OnDestroy {
     this.refreshInFlight = this.http
       .post<ApiEnvelope<RefreshResponse>>(`${this.apiUrl}/auth/refresh`, {
         refreshToken: existing.refreshToken,
-      })
+      }, { withCredentials: true })
       .pipe(
         map((res) => this.unwrap(res).tokens),
         tap((tokens) => {
@@ -123,6 +129,7 @@ export class AuthService implements OnDestroy {
           error: () => (this.refreshInFlight = null),
         }),
         map((tokens) => this.toStored(tokens, existing.remember)),
+        shareReplay(1),
       );
 
     return this.refreshInFlight;
@@ -130,19 +137,35 @@ export class AuthService implements OnDestroy {
 
   forgotPassword(payload: ForgotPasswordPayload): Observable<void> {
     return this.http
-      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/forgot-password`, payload)
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/forgot-password`, payload, {
+        withCredentials: true,
+      })
+      .pipe(map(() => undefined));
+  }
+
+  resetPassword(token: string, newPassword: string, confirmPassword: string): Observable<void> {
+    return this.http
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/reset-password`, {
+        token,
+        newPassword,
+        confirmPassword,
+      }, { withCredentials: true })
       .pipe(map(() => undefined));
   }
 
   verifyEmail(token: string): Observable<void> {
     return this.http
-      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/verify-email`, { token })
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/verify-email`, { token }, {
+        withCredentials: true,
+      })
       .pipe(map(() => undefined));
   }
 
   resendVerification(email: string): Observable<void> {
     return this.http
-      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/resend-verification`, { email })
+      .post<ApiEnvelope<Record<string, never>>>(`${this.apiUrl}/auth/resend-verification`, { email }, {
+        withCredentials: true,
+      })
       .pipe(map(() => undefined));
   }
 
@@ -150,16 +173,31 @@ export class AuthService implements OnDestroy {
     const tokens = this.storage.getTokens();
     if (!tokens) return false;
     const expiresAt = tokens.issuedAt + tokens.expiresIn * 1000;
-    return Date.now() < expiresAt;
+    return Date.now() < expiresAt - 10_000; // 10s clock-skew buffer
+  }
+
+  getTokenExpiryDate(): Date | null {
+    const tokens = this.storage.getTokens();
+    if (!tokens) return null;
+    return new Date(tokens.issuedAt + tokens.expiresIn * 1000);
+  }
+
+  getSessionType(): 'remembered' | 'temporary' | null {
+    const tokens = this.storage.getTokens();
+    if (!tokens) return null;
+    return tokens.remember ? 'remembered' : 'temporary';
+  }
+
+  getSessionRemainingSeconds(): number | null {
+    const expiry = this.getTokenExpiryDate();
+    if (!expiry) return null;
+    return Math.max(Math.floor((expiry.getTime() - Date.now()) / 1000), 0);
   }
 
   setUserFromCache(user: User | null): void {
     this.userSignal.set(user);
   }
 
-  /**
-   * Start the proactive refresh timer for an existing session (e.g. on app boot).
-   */
   startRefreshTimerFromCache(): void {
     const tokens = this.storage.getTokens();
     if (tokens && this.hasValidAccessToken()) {
@@ -184,24 +222,19 @@ export class AuthService implements OnDestroy {
     this.scheduleRefresh(tokens.expiresIn);
   }
 
-  /**
-   * Schedule a proactive token refresh 60 seconds before expiry.
-   * Avoids the user hitting a 401 mid-request.
-   */
   private scheduleRefresh(expiresIn: number): void {
     this.clearRefreshTimer();
-    // Refresh when 80% of the access token lifetime has elapsed,
-    // but no later than 60s before expiry
-    const refreshInMs = Math.max((expiresIn * 0.8) * 1000, (expiresIn - 60) * 1000);
+    const refreshInMs = Math.min(
+      (expiresIn * 0.8) * 1000,
+      Math.max((expiresIn - 60) * 1000, 0),
+    );
 
     this.refreshTimer = setTimeout(() => {
       const tokens = this.storage.getTokens();
       if (!tokens) return;
 
       this.refreshTokens().subscribe({
-        error: () => {
-          // Proactive refresh failed — will be handled on next request
-        },
+        error: () => {},
       });
     }, refreshInMs);
   }

@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { CommonModule, DatePipe } from '@angular/common';
 import { Router } from '@angular/router';
 import { AuthService } from '../../core/services/auth.service';
+import { StorageService } from '../../core/services/storage.service';
 import { ToastService } from '../../core/services/toast.service';
 import { User } from '../../core/models/auth.model';
 import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner/loading-spinner.component';
@@ -21,7 +22,24 @@ export class DashboardComponent implements OnInit {
 
   readonly loading = signal(true);
   readonly user = this.auth.user;
+  private readonly storage = inject(StorageService);
   readonly initials = computed(() => this.computeInitials(this.user()));
+  readonly isRemembered = computed(() => this.storage.isRemembered());
+  readonly tokenExpiryDate = computed(() => this.auth.getTokenExpiryDate());
+  readonly sessionTypeLabel = computed(() =>
+    this.isRemembered() ? 'Remember me session' : 'Temporary session',
+  );
+  readonly tokenExpiryLabel = computed(() => {
+    const expiry = this.tokenExpiryDate();
+    return expiry ? `Expires ${expiry.toLocaleString()}` : 'Expiry unknown';
+  });
+  readonly sessionHint = computed(() =>
+    this.isRemembered()
+      ? 'Your session will persist after closing this browser.'
+      : 'Your session ends when this browser tab closes.',
+  );
+  readonly resendLoading = signal(false);
+  readonly resendSuccess = signal(false);
 
   ngOnInit(): void {
     if (!this.user()) {
@@ -36,6 +54,27 @@ export class DashboardComponent implements OnInit {
     } else {
       this.loading.set(false);
     }
+  }
+
+  resendVerification(): void {
+    const user = this.user();
+    if (!user) {
+      this.toast.error('Unable to resend verification email.');
+      return;
+    }
+
+    this.resendLoading.set(true);
+    this.auth.resendVerification(user.email).subscribe({
+      next: () => {
+        this.resendLoading.set(false);
+        this.resendSuccess.set(true);
+        this.toast.success('Verification email sent');
+      },
+      error: (err: { message?: string }) => {
+        this.resendLoading.set(false);
+        this.toast.error(err.message ?? 'Failed to resend verification email');
+      },
+    });
   }
 
   logout(): void {

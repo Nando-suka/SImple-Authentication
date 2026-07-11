@@ -8,6 +8,12 @@
     <h1>Welcome back</h1>
     <p class="subtitle">Sign in to continue to your dashboard.</p>
 
+    @if (form.invalid && (form.touched || form.dirty)) {
+      <div class="card" style="padding: 14px; margin-bottom: 16px; border-left: 4px solid var(--color-warning); background: var(--color-warning-soft);">
+        <p style="margin: 0; color: var(--color-warning); font-weight: 600;">Please fix the highlighted fields below.</p>
+      </div>
+    }
+
     @if (lockedOut()) {
       <div class="card" style="padding: 14px; margin-bottom: 16px; border-left: 4px solid var(--color-danger);">
         <p style="margin: 0; color: var(--color-danger); font-weight: 600;">Account locked</p>
@@ -66,6 +72,8 @@
           <div class="form-field__error">
             @if (hasError('password', 'required')) {
               Password is required
+            } @else if (hasError('password', 'minlength')) {
+              Password must be at least 8 characters
             }
           </div>
         }
@@ -78,6 +86,9 @@
         </label>
         <a routerLink="/forgot-password">Forgot password?</a>
       </div>
+      <p class="form-field__hint" style="margin: 4px 0 12px;">
+        Keep me signed in on this device for a longer session.
+      </p>
 
       <button type="submit" class="btn btn--primary btn--block" [disabled]="loading() || lockedOut()">
         @if (loading()) {

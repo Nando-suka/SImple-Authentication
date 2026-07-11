@@ -1,6 +1,5 @@
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
-import { v4 as uuidv4 } from 'uuid';
 import { prisma } from '../config/database';
 import { env } from '../config/env';
 import { logger } from '../utils/logger';
@@ -10,7 +9,7 @@ import {
   verifyRefreshToken,
   refreshExpiryDate,
 } from './tokenService';
-import { sendVerificationEmail } from './emailService';
+import { sendVerificationEmail, sendPasswordResetEmail } from './emailService';
 import {
   BadRequestError,
   ConflictError,
@@ -35,9 +34,6 @@ export type AuthTokens = {
   expiresIn: number;
 };
 
-// Prevent concurrent refresh token rotation for the same user
-const refreshLocks = new Map<string, Promise<AuthTokens | null>>();
-
 const toPublicUser = (user: {
   id: string;
   name: string;
@@ -53,26 +49,32 @@ const toPublicUser = (user: {
 });
 
 const accessTtlSeconds = (): number => {
-  const match = env.jwt.accessExpiresIn.match(/^(\d+)([smh])$/);
+  const match = env.jwt.accessExpiresIn.match(/^(\d+)([smhd])$/);
   if (!match) return 900;
   const value = parseInt(match[1], 10);
   const unit = match[2];
-  return unit === 's' ? value : unit === 'm' ? value * 60 : value * 3600;
+  if (unit === 's') return value;
+  if (unit === 'm') return value * 60;
+  if (unit === 'h') return value * 3600;
+  return value * 86400; // days
 };
 
 /**
- * Constant-time string comparison to prevent timing attacks.
- * Falls back to byte-length check if inputs differ in length.
+ * Constant-time string comparison padded to a fixed length to prevent
+ * both timing attacks and length-leakage side channels.
  */
+const FIXED_CMP_LEN = 512;
+
 const timingSafeEqual = (a: string, b: string): boolean => {
-  if (a.length !== b.length) return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
+  const padA = a.padEnd(FIXED_CMP_LEN, '\0');
+  const padB = b.padEnd(FIXED_CMP_LEN, '\0');
+  const bufA = Buffer.from(padA, 'utf8');
+  const bufB = Buffer.from(padB, 'utf8');
   return crypto.timingSafeEqual(bufA, bufB);
 };
 
 const issueTokens = async (userId: string, email: string): Promise<AuthTokens> => {
-  const jti = uuidv4();
+  const jti = crypto.randomUUID();
   const accessToken = signAccessToken({ sub: userId, email, type: 'access' });
   const refreshToken = signRefreshToken({ sub: userId, type: 'refresh', jti });
   const exp = refreshExpiryDate();
@@ -97,10 +99,9 @@ export const register = async (
   }
 
   const passwordHash = await bcrypt.hash(input.password, env.bcryptRounds);
-  const verificationToken = uuidv4();
+  const verificationToken = crypto.randomUUID();
   const verificationExp = new Date(Date.now() + env.email.verificationExpiresIn);
 
-  // Atomic transaction: create user + issue tokens in one DB operation
   const result = await prisma.$transaction(async (tx) => {
     const user = await tx.user.create({
       data: {
@@ -113,7 +114,7 @@ export const register = async (
       select: { id: true, name: true, email: true, emailVerified: true, createdAt: true },
     });
 
-    const jti = uuidv4();
+    const jti = crypto.randomUUID();
     const accessToken = signAccessToken({ sub: user.id, email: user.email, type: 'access' });
     const refreshToken = signRefreshToken({ sub: user.id, type: 'refresh', jti });
     const exp = refreshExpiryDate();
@@ -147,7 +148,6 @@ export const login = async (
     throw new UnauthorizedError('Invalid credentials');
   }
 
-  // Check account lockout
   if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
     const remainingMs = user.lockedUntil.getTime() - Date.now();
     const remainingMin = Math.ceil(remainingMs / 60000);
@@ -185,12 +185,10 @@ export const login = async (
     throw new UnauthorizedError('Invalid credentials');
   }
 
-  // Check email verification
   if (!user.emailVerified) {
     throw new ForbiddenError('Please verify your email before signing in');
   }
 
-  // Successful login — reset lockout counters
   await prisma.user.update({
     where: { id: user.id },
     data: { failedLoginAttempts: 0, lockedUntil: null },
@@ -230,11 +228,10 @@ export const verifyEmail = async (token: string): Promise<void> => {
 export const resendVerification = async (email: string): Promise<void> => {
   const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
   if (!user || user.emailVerified) {
-    // Don't reveal whether the email is registered or already verified
     return;
   }
 
-  const verificationToken = uuidv4();
+  const verificationToken = crypto.randomUUID();
   const verificationExp = new Date(Date.now() + env.email.verificationExpiresIn);
 
   await prisma.user.update({
@@ -245,6 +242,57 @@ export const resendVerification = async (email: string): Promise<void> => {
   sendVerificationEmail(user.email, verificationToken, user.name).catch((err) => {
     logger.error('email', 'failed to resend verification', { email, error: String(err) });
   });
+};
+
+export const forgotPassword = async (email: string): Promise<void> => {
+  const user = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
+  if (!user) {
+    // Don't reveal whether the email is registered
+    return;
+  }
+
+  const resetToken = crypto.randomUUID();
+  const resetTokenExp = new Date(Date.now() + env.email.resetExpiresIn);
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { resetToken, resetTokenExp },
+  });
+
+  sendPasswordResetEmail(user.email, resetToken, user.name).catch((err) => {
+    logger.error('email', 'failed to send password reset', { email, error: String(err) });
+  });
+
+  logger.info('auth', 'password reset requested', { userId: user.id });
+};
+
+export const resetPassword = async (token: string, newPassword: string): Promise<void> => {
+  const user = await prisma.user.findUnique({ where: { resetToken: token } });
+  if (!user) {
+    throw new BadRequestError('Invalid or expired reset link');
+  }
+
+  if (user.resetTokenExp && user.resetTokenExp.getTime() < Date.now()) {
+    throw new BadRequestError('Reset link has expired');
+  }
+
+  const passwordHash = await bcrypt.hash(newPassword, env.bcryptRounds);
+
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      passwordHash,
+      resetToken: null,
+      resetTokenExp: null,
+      // Invalidate all existing refresh tokens on password reset
+      refreshToken: null,
+      refreshTokenExp: null,
+      failedLoginAttempts: 0,
+      lockedUntil: null,
+    },
+  });
+
+  logger.info('auth', 'password reset completed', { userId: user.id });
 };
 
 export const refresh = async (refreshToken: string): Promise<{ tokens: AuthTokens }> => {
@@ -260,7 +308,6 @@ export const refresh = async (refreshToken: string): Promise<{ tokens: AuthToken
     throw new UnauthorizedError('Refresh token has been revoked');
   }
 
-  // Timing-safe comparison to prevent timing attacks
   const tokenMatch = user.refreshToken
     ? timingSafeEqual(user.refreshToken, refreshToken)
     : false;
@@ -272,24 +319,36 @@ export const refresh = async (refreshToken: string): Promise<{ tokens: AuthToken
     throw new UnauthorizedError('Refresh token has expired');
   }
 
-  // Prevent concurrent refresh requests from rotating the same token
-  const lockKey = user.id;
-  const existing = refreshLocks.get(lockKey);
-  if (existing) {
-    const result = await existing;
-    if (result) return { tokens: result };
-    // If the concurrent refresh failed, proceed with this one
+  // DB-level atomic compare-and-swap: only rotate if the token still matches.
+  // This eliminates the in-memory lock and prevents concurrent rotation.
+  const jti = crypto.randomUUID();
+  const newAccessToken = signAccessToken({ sub: user.id, email: user.email, type: 'access' });
+  const newRefreshToken = signRefreshToken({ sub: user.id, type: 'refresh', jti });
+  const exp = refreshExpiryDate();
+
+  const updated = await prisma.user.updateMany({
+    where: {
+      id: user.id,
+      refreshToken: refreshToken, // CAS condition
+    },
+    data: {
+      refreshToken: newRefreshToken,
+      refreshTokenExp: exp,
+    },
+  });
+
+  if (updated.count === 0) {
+    // Token was already rotated by another request
+    throw new UnauthorizedError('Refresh token has already been used');
   }
 
-  const promise = issueTokens(user.id, user.email);
-  refreshLocks.set(lockKey, promise);
-
-  try {
-    const tokens = await promise;
-    return { tokens };
-  } finally {
-    refreshLocks.delete(lockKey);
-  }
+  return {
+    tokens: {
+      accessToken: newAccessToken,
+      refreshToken: newRefreshToken,
+      expiresIn: accessTtlSeconds(),
+    },
+  };
 };
 
 export const logout = async (userId: string): Promise<void> => {

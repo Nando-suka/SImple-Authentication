@@ -85,6 +85,7 @@ The dev server proxies `/api/*` to `http://localhost:3000` (see `frontend/proxy.
 | `SMTP_PASS`             | (empty)                       | SMTP password                                    |
 | `SMTP_FROM`             | `"SimpleAuth <noreply@...>"`  | Sender address                                   |
 | `VERIFICATION_EXPIRES_IN`| `86400000` (24h)              | Email verification link TTL                      |
+| `RESET_EXPIRES_IN`      | `3600000` (1h)                | Password reset link TTL                          |
 | `CSRF_SECRET`           | (required, 32+ chars)         | Secret for signing CSRF tokens                   |
 | `CSRF_COOKIE_MAX_AGE`   | `3600000` (1h)                | XSRF-TOKEN cookie lifetime                       |
 
@@ -101,6 +102,7 @@ All responses use the envelope `{ status, message, data }`. `status` is `"succes
 | POST   | `/api/auth/login`          | public   | Returns user + tokens (blocked if email not verified)|
 | POST   | `/api/auth/refresh`        | public*  | Exchanges a refresh token for a new pair             |
 | POST   | `/api/auth/forgot-password`| public   | Always returns 200; never reveals account existence  |
+| POST   | `/api/auth/reset-password`| public   | Resets password with token from email link        |
 | POST   | `/api/auth/verify-email`   | public   | Verifies email with token from verification link     |
 | POST   | `/api/auth/resend-verification` | public | Resends verification email (silent if not registered)|
 | POST   | `/api/auth/logout`         | bearer+CSRF | Revokes the user's current refresh token          |
@@ -148,12 +150,13 @@ Content-Type: application/json
 ## Security
 
 - **Email verification**: new accounts are created with `emailVerified = false`. A verification link (24-hour expiry) is emailed. Login is blocked until the user clicks the link. `POST /api/auth/verify-email` validates the token; `POST /api/auth/resend-verification` issues a fresh token.
+- **Password reset**: `POST /api/auth/forgot-password` generates a time-limited reset token (1-hour expiry), stores it on the user, and emails a link. `POST /api/auth/reset-password` validates the token, hashes the new password, and **invalidates all existing refresh tokens** to force re-authentication on all devices.
 - **Account lockout**: after N failed login attempts (`LOCKOUT_MAX_ATTEMPTS`, default 5), the account is locked for `LOCKOUT_DURATION_MS` (default 15 min). The login endpoint returns `429` with a remaining-time message. Successful login resets the counter. Lockout check is performed **before** bcrypt comparison to prevent timing-based account enumeration.
 - **CSRF protection**: double-submit cookie pattern with **timing-safe comparison**. `GET /api/auth/csrf-token` sets a HMAC-signed `XSRF-TOKEN` cookie (httpOnly=false, SameSite=Strict). The Angular interceptor reads this cookie and sends its value as the `x-csrf-token` header on POST/PUT/PATCH/DELETE. The server verifies the cookie signature with `crypto.timingSafeEqual` and compares the raw token with `crypto.timingSafeEqual`. An **Origin/Referer header check** provides defence-in-depth against CSRF. Applied to the `/logout` endpoint.
 - **Password hashing**: bcrypt with cost factor 12 (`BCRYPT_ROUNDS`). Plaintext passwords are never stored or logged.
 - **Password strength**: minimum 8 characters, must include uppercase, lowercase, and a number (enforced on both frontend and backend).
 - **JWT**: HS256, access token 15 min, refresh token 7 days, distinct secrets, `jti` for traceability.
-- **Refresh-token rotation**: every successful `/refresh` issues a new refresh token and replaces the one stored on the user; the old one is invalidated. Token comparison uses **`crypto.timingSafeEqual`** to prevent timing attacks. A **concurrent refresh lock** prevents multiple simultaneous requests from rotating the same token.
+- **Refresh-token rotation**: every successful `/refresh` issues a new refresh token and replaces the one stored on the user; the old one is invalidated. Uses a **DB-level atomic compare-and-swap** (`UPDATE ... WHERE refreshToken = <old>`) — no in-memory locks, works across multiple server instances. Token comparison uses **`crypto.timingSafeEqual`** with fixed-length padding to prevent timing attacks and length-leakage side channels.
 - **Token storage**:
   - "Remember me" → `localStorage` (survives browser restart).
   - Default → `sessionStorage` (cleared when the tab closes).
@@ -172,6 +175,7 @@ Content-Type: application/json
 - **Body size limit**: 10 KB per request to mitigate DoS via large payloads.
 - **Request ID**: every request receives a UUID (`X-Request-Id` header) for distributed tracing. Logged in structured output and included in all error responses.
 - **Structured logging**: all log output uses a structured format (`[LEVEL] [component] message {context}`). Console output in development; ready for JSON transport in production. Database queries are logged at debug level with duration.
+- **Production secret enforcement**: `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, and `CSRF_SECRET` have dev-mode fallbacks for convenience, but the app **refuses to start in production** if any of them still use the default values.
 - **Atomic registration**: user creation and token issuance happen inside a Prisma `$transaction`, ensuring no partial state on failure.
 - **Graceful shutdown**: `SIGTERM`/`SIGINT` handlers drain the HTTP server and disconnect Prisma cleanly before exiting. Unhandled rejections and uncaught exceptions are caught and logged.
 - **Health check**: `GET /api/health` pings the database (`SELECT 1`) and returns uptime, memory usage (RSS + heap), and DB connection status.
@@ -194,6 +198,8 @@ model User {
   emailVerified        Boolean   @default(false) @map("email_verified")
   verificationToken    String?   @unique @map("verification_token")
   verificationExp      DateTime? @map("verification_exp")
+  resetToken           String?   @unique @map("reset_token")
+  resetTokenExp        DateTime? @map("reset_token_exp")
   failedLoginAttempts  Int       @default(0) @map("failed_login_attempts")
   lockedUntil          DateTime? @map("locked_until")
   createdAt            DateTime  @default(now()) @map("created_at")
@@ -229,7 +235,7 @@ model User {
 ## Frontend architecture
 
 - **Angular 17**, standalone components, signals, new control-flow syntax (`@if`/`@for`).
-- **Routing**: lazy-loaded feature components in `app.routes.ts`. Guards are wired per route. New pages: `/verify-email` (landing page for verification link) and `/unverified-email` (shown when login is blocked pending email verification).
+- **Routing**: lazy-loaded feature components in `app.routes.ts`. Guards are wired per route. Pages: `/verify-email` (landing page for verification link), `/unverified-email` (shown when login is blocked pending email verification), and `/reset-password` (set new password from email link).
 - **State**:
   - `AuthService` holds a `signal<User | null>` for the current user.
   - `StorageService` is the only abstraction over `localStorage` / `sessionStorage`.
@@ -290,7 +296,17 @@ curl -s -X POST http://localhost:3000/api/auth/logout \
 # 8. Health check (returns DB status + memory usage)
 curl -s http://localhost:3000/api/health
 
-# 9. Resend verification email
+# 9. Forgot password (sends reset email)
+curl -s -X POST http://localhost:3000/api/auth/forgot-password \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"jane@example.com"}'
+
+# 10. Reset password (use token from email)
+curl -s -X POST http://localhost:3000/api/auth/reset-password \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"paste-token-from-email","newPassword":"NewSecret123","confirmPassword":"NewSecret123"}'
+
+# 11. Resend verification email
 curl -s -X POST http://localhost:3000/api/auth/resend-verification \
   -H 'Content-Type: application/json' \
   -d '{"email":"jane@example.com"}'

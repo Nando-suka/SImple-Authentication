@@ -34,7 +34,7 @@ export class LoginComponent implements OnInit {
   readonly lockoutMessage = signal('');
   readonly form: FormGroup = this.fb.group({
     identifier: ['', [Validators.required, Validators.minLength(3)]],
-    password: ['', [Validators.required, Validators.minLength(1)]],
+    password: ['', [Validators.required, Validators.minLength(8)]],
     remember: [false],
   });
 

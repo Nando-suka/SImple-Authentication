@@ -7,6 +7,7 @@ import {
   refreshSchema,
   registerSchema,
   resendVerificationSchema,
+  resetPasswordSchema,
   verifyEmailSchema,
 } from '../validators/authValidators';
 import { BadRequestError } from '../utils/errors';
@@ -68,13 +69,22 @@ export const me = async (req: Request, res: Response, next: NextFunction) => {
 export const forgotPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { email } = forgotPasswordSchema.parse(req.body);
-    // Intentionally do not reveal whether the email is registered.
-    void email;
+    await authService.forgotPassword(email);
     return ok(
       res,
       'If an account with that email exists, a password reset link has been sent',
       null,
     );
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const resetPassword = async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { token, newPassword } = resetPasswordSchema.parse(req.body);
+    await authService.resetPassword(token, newPassword);
+    return ok(res, 'Password reset successful. You can now sign in with your new password.', null);
   } catch (err) {
     next(err);
   }
